@@ -74,6 +74,9 @@ static void update(NVDevEvoRec *dev, const NVEvoUpdateState *u, NvBool release)
 #define nvRemoveUnusedHdmiDpAudioDevice(...) ((void)0)
 #define ApplyProposedModeSetStateOneApiHeadPostModesetUpdate(...) ((void)0)
 #define nvIsUpdateStateEmpty(...) TRUE
+/* 620 moved VRR enable/disable into the kickoff; it touches no windows. */
+#define nvEnableVrr(...) ((void)0)
+#define nvDisableVrr(...) ((void)0)
 
 /* z-trace logging is a no-op in the models. */
 #define ZTraceMultiTileConfigCA(...) ((void)0)

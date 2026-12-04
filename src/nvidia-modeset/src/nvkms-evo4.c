@@ -3027,7 +3027,7 @@ static void ZTraceMultiTileConfigCA(const NVDispEvoRec *pDispEvo,
                  "z-trace: head %u %s tiles 0x%x (%u) hActive %u pclk %u dsc %u slices %u sliceWidth %u",
                  head, (pTimings != NULL) ? "set" : "release",
                  pConfig->tilesMask, numTiles, hActive,
-                 (pTimings != NULL) ? pTimings->pixelClock : 0,
+                 (pTimings != NULL) ? (NvU32)(pTimings->pixelClockHz / 1000) : 0,
                  dsc ? (NvU32)pDscInfo->type : 0, sliceCount, sliceWidth);
 
     {

@@ -26,7 +26,12 @@ struct Address
 {
     typedef char StringBuffer[64];
     const char *toString(StringBuffer &) const { return "sink"; }
+    NvU64 pack() const { return 0; }
 };
+
+/* 620 prints addresses with these dp_address.h macros. */
+#define DP_ADDR_FMT "%x.%x.%x.%x.%x.%x"
+#define DP_ADDR_ARGS(p) 0u, 0u, 0u, 0u, 0u, (unsigned)(p)
 
 struct DscCaps
 {
