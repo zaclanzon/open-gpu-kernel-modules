@@ -497,6 +497,10 @@ namespace DisplayPort
             bool isCompliance;
         };
 
+        void readDeviceDscCaps(DeviceImpl * dev);
+
+        void refreshReturningDeviceCaps(DeviceImpl * dev);
+
         void processNewDevice(const ProcessNewDeviceParams &params);
 
         void applyEdidWARs(Edid &edid, DiscoveryManager::Device &device);
@@ -718,6 +722,7 @@ namespace DisplayPort
         bool isLinkInD3();
         bool isLinkActive();
         bool isLinkLost();
+        bool isActiveSstLinkStillTrained();
         bool trainSingleHeadMultipleSSTLinkNotAlive(GroupImpl *pGroupAttached);
         bool isLinkAwaitingTransition();
         bool isNoActiveStreamAndPowerdown();

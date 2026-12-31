@@ -506,6 +506,67 @@ static bool hasLegacyDownstreamPort(DeviceImpl * dev)
     return !FLD_TEST_DRF(_DPCD, _DOWNSTREAMPORT, _TYPE, _DISPLAYPORT, byte);
 }
 
+//
+// Read a device's DSC caps and decide whether a DSC stream can be sent to it.
+//
+void ConnectorImpl::readDeviceDscCaps(DeviceImpl * dev)
+{
+    if (isInternalDpTunnelTbt3Downstream())
+    {
+        dev->resetDscAndFecCaps();
+        DP_PRINTF(DP_NOTICE, "DP> Skipping DSC/FEC probe for TBT3 downstream device (LTTPR count = 0)");
+        return;
+    }
+
+    bool bGpuDscSupported;
+
+    // Check GPU DSC Support
+    main->getDscCaps(&bGpuDscSupported);
+    if (!bGpuDscSupported)
+    {
+        return;
+    }
+
+    if (dev->getDSCSupport())
+    {
+        // Read and parse DSC caps only if panel supports DSC
+        dev->readAndParseDSCCaps();
+
+        // Read and Parse Branch Specific DSC Caps
+        if (!dev->isVideoSink() && !dev->isAudioSink())
+        {
+            dev->readAndParseBranchSpecificDSCCaps();
+        }
+    }
+
+    if (!dev->processedEdid.WARFlags.bIgnoreDscCap)
+    {
+        // Check if DSC is possible for the device and if so, set DSC Decompression device.
+        dev->setDscDecompressionDevice(this->bDscCapBasedOnParent);
+    }
+}
+
+//
+// A sink that was discovered before its DPCD was ready, as on wake, can have
+// DSC cached as unsupported, and a complete match keeps that device. Re-read
+// the DSC and FEC caps of a returning SST device without DSC support. Devices
+// with DSC keep their caps, so a bad read cannot affect an active DSC stream.
+//
+void ConnectorImpl::refreshReturningDeviceCaps(DeviceImpl * dev)
+{
+    if (dev->isMultistream() || dev->isDSCSupported() || linkAwaitingTransition)
+    {
+        return;
+    }
+
+    readDeviceDscCaps(dev);
+
+    if (!isInternalDpTunnelTbt3Downstream() && this->isFECSupported())
+    {
+        dev->getFECSupport();
+    }
+}
+
 void ConnectorImpl::processNewDevice(const ProcessNewDeviceParams &params)
 {
     const DiscoveryManager::Device &device = params.device;
@@ -635,6 +696,7 @@ void ConnectorImpl::processNewDevice(const ProcessNewDeviceParams &params)
 
     // Complete match, make sure its marked as plugged
     existingDev->plugged = true;
+    refreshReturningDeviceCaps(existingDev);
     if (existingDev->isActive())
         existingDev->activeGroup->update(existingDev, true);
 
@@ -848,38 +910,7 @@ create:
         // Following this assesslink calls fireEvents() which will report
         // the new devies to clients and client will have the correct DSC caps.
         //
-        if (isInternalDpTunnelTbt3Downstream())
-        {
-            newDev->resetDscAndFecCaps();
-            DP_PRINTF(DP_NOTICE, "DP> Skipping DSC/FEC probe for TBT3 downstream device (LTTPR count = 0)");
-        }
-        else
-        {
-            bool bGpuDscSupported;
-
-            // Check GPU DSC Support
-            main->getDscCaps(&bGpuDscSupported);
-            if (bGpuDscSupported)
-            {
-                if (newDev->getDSCSupport())
-                {
-                    // Read and parse DSC caps only if panel supports DSC
-                    newDev->readAndParseDSCCaps();
-
-                    // Read and Parse Branch Specific DSC Caps
-                    if (!newDev->isVideoSink() && !newDev->isAudioSink())
-                    {
-                        newDev->readAndParseBranchSpecificDSCCaps();
-                    }
-                }
-
-                if (!processedEdid.WARFlags.bIgnoreDscCap)
-                {
-                    // Check if DSC is possible for the device and if so, set DSC Decompression device.
-                    newDev->setDscDecompressionDevice(this->bDscCapBasedOnParent);
-                }
-            }
-        }
+        readDeviceDscCaps(newDev);
     }
 
     if (newDev->peerDevice == Dongle)
@@ -6363,6 +6394,39 @@ bool ConnectorImpl::isLinkInD3()
     return (hal->getPowerState() == PowerStateD3);
 }
 
+//
+// True when an SST sink still holds the link that an attached head drives.
+//
+// A sink can pulse HPD without losing its link, as the Samsung G9 does after
+// waking. Assessing the link then puts the active head in flush mode and
+// retrains it. On GB20x the flush entry and the training each took about 30 s
+// in GSP (2026-11-13), with the nvkms and RM API locks held throughout. The
+// last assessment still describes a link that never went down, so the caller
+// can keep it. The link status is read from the sink here, not from the cache.
+//
+bool ConnectorImpl::isActiveSstLinkStillTrained()
+{
+    if (linkUseMultistream() || linkAwaitingTransition || isLinkQuiesced)
+    {
+        return false;
+    }
+
+    GroupImpl * group = getActiveGroupForSST();
+    if (!group || !group->isHeadAttached() || group->headInFirmware)
+    {
+        return false;
+    }
+
+    if (!isLinkActive() || hal->isDpcdOffline() ||
+        hal->getPowerState() != PowerStateD0)
+    {
+        return false;
+    }
+
+    hal->setDirtyLinkStatus(true);
+    return !isLinkLost();
+}
+
 bool ConnectorImpl::trainLinkOptimizedSingleHeadMultipleSST(GroupImpl *pGroupAttached)
 {
     if (!pGroupAttached)
@@ -8980,7 +9044,15 @@ void ConnectorImpl::notifyLongPulseHotplugSST()
             //
             hal->setPowerState(PowerStateD0);
         }
-        this->assessLink();
+
+        if (isActiveSstLinkStillTrained())
+        {
+            DP_PRINTF(DP_NOTICE, "DP-CONN> Link still trained with a head attached, keeping the last assessment");
+        }
+        else
+        {
+            this->assessLink();
+        }
     }
 
     if (hal->getLegacyPortCount() != 0)
