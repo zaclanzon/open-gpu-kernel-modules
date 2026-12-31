@@ -1465,6 +1465,13 @@ static void EvoSetDpDscParamsC9(const NVDispEvoRec *pDispEvo,
     nvAssert((pDscInfo->dp.dscMode == NV_DSC_EVO_MODE_DUAL) ||
                 (pDscInfo->dp.dscMode == NV_DSC_EVO_MODE_SINGLE));
 
+    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                 "z-trace: head %u DP DSC mode %u bppX16 %u slices %u pps %08x %08x %08x %08x %08x",
+                 head, (NvU32)pDscInfo->dp.dscMode,
+                 pDscInfo->dp.bitsPerPixelX16, pDscInfo->sliceCount,
+                 pDscInfo->dp.pps[0], pDscInfo->dp.pps[1], pDscInfo->dp.pps[2],
+                 pDscInfo->dp.pps[3], pDscInfo->dp.pps[4]);
+
     nvDmaSetStartEvoMethod(pChannel, NVC97D_HEAD_SET_DSC_CONTROL(head), 1);
     nvDmaSetEvoMethodData(pChannel,
         DRF_DEF(C97D, _HEAD_SET_DSC_CONTROL, _ENABLE, _TRUE) |
@@ -2116,6 +2123,45 @@ EvoSetCtrlIsModePossibleParamsCA(
     return TRUE;
 }
 
+/* z-trace: IMP's required tiling and the allocator's result for a modeset. */
+static void ZTraceImpCA(const NVDispEvoRec *pDispEvo,
+                        const NVEvoIsModePossibleDispInput *pInput,
+                        const NVC372_CTRL_IS_MODE_POSSIBLE_PARAMS *pImp,
+                        const NvU32 numRequiredTiles[NVKMS_MAX_HEADS_PER_DISP],
+                        const NVEvoIsModePossibleDispOutput *pOutput,
+                        const NvBool assigned)
+{
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    NvBool modeset = FALSE;
+
+    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+        modeset = modeset || ((pInput->head[head].pTimings != NULL) &&
+                              pInput->head[head].modesetRequested);
+    }
+    if (!modeset) {
+        return;
+    }
+
+    nvEvoLogDisp(pDispEvo, assigned ? EVO_LOG_INFO : EVO_LOG_WARN,
+                 "z-trace: IMP heads %u assignments %u required tiles %u allocation %s",
+                 (NvU32)pImp->numHeads, (NvU32)pImp->numTilingAssignments,
+                 (NvU32)pImp->tilingAssignments[0].numTiles,
+                 assigned ? "ok" : "FAILED");
+
+    for (NvU32 i = 0; i < pImp->numHeads; i++) {
+        const NvU32 head = pImp->head[i].headIndex;
+
+        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                     "z-trace: IMP head %u modeset %u required %u dsc %u sliceMask 0x%x maxSliceWidth %u -> slices %u tiles 0x%x",
+                     head, (NvU32)pInput->head[head].modesetRequested,
+                     numRequiredTiles[head], (NvU32)pImp->head[i].bEnableDsc,
+                     pImp->head[i].possibleDscSliceCountMask,
+                     pImp->head[i].maxDscSliceWidth,
+                     pOutput->head[head].dscSliceCount,
+                     pOutput->head[head].multiTileConfig.tilesMask);
+    }
+}
+
 static NvBool RequiredScalerTiles(const NVHwModeTimingsEvo *pTimings)
 {
     return (pTimings->viewPort.out.width != pTimings->viewPort.in.width) ||
@@ -2135,6 +2181,7 @@ static void UnassignExtraOrIncompatibleTiles(
     const NVDispEvoRec *pDispEvo,
     NVHwHeadMultiTileConfigRec *pMultiTileConfig,
     const NVHwModeTimingsEvo *pTimings,
+    const struct NvKmsUsageBounds *pUsage,
     const NvU32 numRequiredTiles)
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
@@ -2165,6 +2212,11 @@ static void UnassignExtraOrIncompatibleTiles(
             layer < ARRAY_LEN(pMultiTileConfig->phywinsMask); layer++) {
         NvU32 numReusedPhywins = 0;
         NvU32 phywin;
+
+        /* Do not retain physical windows for layers excluded by IMP. */
+        if (!pUsage->layer[layer].usable) {
+            continue;
+        }
         FOR_EACH_INDEX_IN_MASK(32, phywin,
             pMultiTileConfig->phywinsMask[layer]) {
             nvAssert(phywin < pDevEvo->numHwPhywins);
@@ -2237,6 +2289,7 @@ static NvBool
 AssignNewPhywinsIfNeeded(const NVDispEvoRec *pDispEvo,
                          NVHwHeadMultiTileConfigRec *pMultiTileConfig,
                          const NvU32 head,
+                         const struct NvKmsUsageBounds *pUsage,
                          NvU32 *pFreePhywinsMask)
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
@@ -2245,6 +2298,12 @@ AssignNewPhywinsIfNeeded(const NVDispEvoRec *pDispEvo,
 
     for (NvU32 layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
         NvU32 phywin;
+
+        if (!pUsage->layer[layer].usable) {
+            nvAssert(outMultiTileConfig.phywinsMask[layer] == 0);
+            continue;
+        }
+
         FOR_EACH_INDEX_IN_MASK(32, phywin, outFreePhywinsMask) {
             nvAssert(phywin < pDevEvo->numHwPhywins);
 
@@ -2272,6 +2331,7 @@ static NvBool AssignNewTilesToHeadIfNeeded(
     NVHwHeadMultiTileConfigRec *pMultiTileConfig,
     const NvU32 head,
     const NVHwModeTimingsEvo *pTimings,
+    const struct NvKmsUsageBounds *pUsage,
     NvU32 numRequiredTiles,
     NvU32 *pFreeTilesMask,
     NvU32 *pFreePhywinsMask)
@@ -2286,21 +2346,19 @@ static NvBool AssignNewTilesToHeadIfNeeded(
     nvAssert(nvPopCount32(outMultiTileConfig.tilesMask) <= numRequiredTiles);
     nvAssert((outMultiTileConfig.tilesMask & outFreeTilesMask) == 0x0);
 
-    /* Return early if we already assigned sufficient tiles. */
-    if (deltaNumRequiredTiles == 0) {
-        return TRUE;
+    if (deltaNumRequiredTiles != 0) {
+        outMultiTileConfig.tilesMask |=
+            GetFreeTiles(pDispEvo, deltaNumRequiredTiles, requiredTileType,
+                         &outFreeTilesMask);
     }
-
-    outMultiTileConfig.tilesMask |=
-        GetFreeTiles(pDispEvo, deltaNumRequiredTiles, requiredTileType,
-                     &outFreeTilesMask);
 
     if (nvPopCount32(outMultiTileConfig.tilesMask) < numRequiredTiles) {
         return FALSE;
     }
 
+    /* Layer usage can change even when the tile count stays the same. */
     if (!AssignNewPhywinsIfNeeded(pDispEvo, &outMultiTileConfig, head,
-                                  &outFreePhywinsMask)) {
+                                  pUsage, &outFreePhywinsMask)) {
         return FALSE;
     }
 
@@ -2416,6 +2474,7 @@ AssignNewTilesToHeadsIfNeeded(
                                               pOutputMultiTileConfig,
                                               head,
                                               pTimings,
+                                              pInput->head[head].pUsage,
                                               numRequiredTiles[head],
                                               &freeTilesMask,
                                               &freePhywinsMask)) {
@@ -2434,7 +2493,18 @@ AssignNewTilesToHeadsIfNeeded(
                                                     pOutput,
                                                     &freeTilesMask,
                                                     &freePhywinsMask);
-                    break;
+
+                    /* Retry the failed head with the reclaimed resources. */
+                    if (AssignNewTilesToHeadIfNeeded(pDispEvo,
+                                                      pOutputMultiTileConfig,
+                                                      head,
+                                                      pTimings,
+                                                      pInput->head[head].pUsage,
+                                                      numRequiredTiles[head],
+                                                      &freeTilesMask,
+                                                      &freePhywinsMask)) {
+                        continue;
+                    }
                 }
 
                 return FALSE;
@@ -2454,7 +2524,8 @@ EvoAssignHwHeadMultiTileConfigDispOutputCA(
 {
     const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
     NvU32 freeTilesMask = NVBIT(pDevEvo->numHwTiles) - 1;
-    NvU32 freePhywinsMask = NVBIT(pDevEvo->numHwPhywins) - 1;
+    /* The capability format allows 32 windows; avoid a 32-bit shift by 32. */
+    NvU32 freePhywinsMask = (NvU32)(NVBIT64(pDevEvo->numHwPhywins) - 1);
 
     for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
         if (pInput->head[head].pTimings == NULL) {
@@ -2483,7 +2554,18 @@ EvoAssignHwHeadMultiTileConfigDispOutputCA(
             UnassignExtraOrIncompatibleTiles(pDispEvo,
                                              &pOutput->head[head].multiTileConfig,
                                              pInput->head[head].pTimings,
+                                             pInput->head[head].pUsage,
                                              numRequiredTiles[head]);
+        } else {
+            /* A flip cannot bind a window or grow its physical assignment. */
+            for (NvU32 layer = 0;
+                    layer < pDevEvo->head[head].numLayers; layer++) {
+                if (pInput->head[head].pUsage->layer[layer].usable &&
+                        nvPopCount32(pOutput->head[head].multiTileConfig.
+                            phywinsMask[layer]) < numRequiredTiles[head]) {
+                    return FALSE;
+                }
+            }
         }
 
         freeTilesMask &= ~pOutput->head[head].multiTileConfig.tilesMask;
@@ -2568,10 +2650,12 @@ EvoIsModePossibleCA(NVDispEvoPtr pDispEvo,
                                                     pInput,
                                                     numRequiredTiles,
                                                     pOutput)) {
+        ZTraceImpCA(pDispEvo, pInput, pImp, numRequiredTiles, pOutput, FALSE);
         pImp->bIsPossible = FALSE;
         goto done;
     }
 
+    ZTraceImpCA(pDispEvo, pInput, pImp, numRequiredTiles, pOutput, TRUE);
     result = TRUE;
 
 done:
@@ -2739,6 +2823,49 @@ static void EvoSetHeadRefClkCA(NVDevEvoPtr pDevEvo, int head, NvBool external,
 }
 
 /*
+ * z-trace: dump every head's ARMed method values as nvkms finds them, before
+ * its first update. Methods nvkms never sends (HEAD_SET_DP_CTRL among them)
+ * keep whatever firmware or an earlier client armed.
+ */
+static void ZTraceArmedHeadStateCA(const NVDispEvoRec *pDispEvo,
+                                   const void *pCoreDma)
+{
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    const NvU32 stride = NVCA7D_HEAD_SET_PROCAMP(1) - NVCA7D_HEAD_SET_PROCAMP(0);
+
+    for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
+        const NvU32 base = NVCA7D_HEAD_SET_PROCAMP(head);
+        char line[128];
+        NvU32 len = 0;
+
+        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                     "z-trace: init head %u active %u dp_ctrl 0x%x dpm 0x%x",
+                     head, pDispEvo->headState[head].pConnectorEvo != NULL,
+                     nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_DP_CTRL(head)),
+                     nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_DPM_CONTROL(head)));
+
+        for (NvU32 offset = 0; offset < stride; offset += 4) {
+            const NvU32 value = nvDmaLoadPioMethod(pCoreDma, base + offset);
+
+            if (value == 0) {
+                continue;
+            }
+            len += nvkms_snprintf(line + len, sizeof(line) - len,
+                                  " %03x=%08x", offset, value);
+            if (len > sizeof(line) - 14) {
+                nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                             "z-trace: init head %u armed%s", head, line);
+                len = 0;
+            }
+        }
+        if (len != 0) {
+            nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                         "z-trace: init head %u armed%s", head, line);
+        }
+    }
+}
+
+/*
  * If the current owner head is active, the hardware does not allow to change
  * the tile/phywin ownership in a single update. NVKMS first needs to detach
  * the tile/phywin from its existing owner and then attach it to another owner
@@ -2755,6 +2882,8 @@ static void EvoInitHwHeadMultiTileConfigCA(NVDevEvoRec *pDevEvo)
 
     FOR_ALL_EVO_DISPLAYS(pDispEvo, sd, pDevEvo) {
         void *pCoreDma = pDevEvo->pSubDevices[sd]->pCoreDma;
+
+        ZTraceArmedHeadStateCA(pDispEvo, pCoreDma);
 
         for (NvU32 head = 0; head < pDevEvo->numHeads; head++) {
             NVDispHeadStateEvoRec *pHeadState = &pDispEvo->headState[head];
@@ -2871,6 +3000,158 @@ static void SetTileSize(NVEvoChannel *pCoreChannel,
     nvAssert(tileStart == hActive);
 }
 
+/*
+ * z-trace: log each head's tile, physical-window and DSC slice programming,
+ * and warn when the per-tile DSC constraints above GetTileWidth() fail.
+ * Release builds compile nvAssert() out, so those failures are otherwise silent.
+ */
+static void ZTraceMultiTileConfigCA(const NVDispEvoRec *pDispEvo,
+                                    const NvU32 head,
+                                    const NVHwModeTimingsEvo *pTimings,
+                                    const NVDscInfoEvoRec *pDscInfo,
+                                    const NVHwHeadMultiTileConfigRec *pConfig)
+{
+    const NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+    const NvU32 numTiles = nvPopCount32(pConfig->tilesMask);
+    const NvBool dsc = (pTimings != NULL) &&
+        (pDscInfo->type != NV_DSC_INFO_EVO_TYPE_DISABLED);
+    const NvU32 hActive = (pTimings != NULL) ? nvEvoVisibleWidth(pTimings) : 0;
+    const NvU32 sliceCount = dsc ? pDscInfo->sliceCount : 0;
+    const NvU32 sliceWidth = (sliceCount != 0) ?
+        NV_UNSIGNED_DIV_CEIL(hActive, sliceCount) : 0;
+    NvU32 tile;
+    NvU32 tileIndex = 0;
+    NvU32 tileStart = 0;
+
+    nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                 "z-trace: head %u %s tiles 0x%x (%u) hActive %u pclk %u dsc %u slices %u sliceWidth %u",
+                 head, (pTimings != NULL) ? "set" : "release",
+                 pConfig->tilesMask, numTiles, hActive,
+                 (pTimings != NULL) ? (NvU32)(pTimings->pixelClockHz / 1000) : 0,
+                 dsc ? (NvU32)pDscInfo->type : 0, sliceCount, sliceWidth);
+
+    {
+        const void *pCoreDma =
+            pDevEvo->pSubDevices[pDispEvo->displayOwner]->pCoreDma;
+
+        nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+                     "z-trace: head %u armed dp_ctrl 0x%x dpm 0x%x dsc_ctrl 0x%x",
+                     head,
+                     nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_DP_CTRL(head)),
+                     nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_DPM_CONTROL(head)),
+                     nvDmaLoadPioMethod(pCoreDma, NVCA7D_HEAD_SET_DSC_CONTROL(head)));
+    }
+
+    for (NvU32 layer = 0; layer < pDevEvo->head[head].numLayers; layer++) {
+        const NvU32 mask = pConfig->phywinsMask[layer];
+        const NvBool bad = (pTimings != NULL) && (mask != 0) &&
+            (nvPopCount32(mask) != numTiles);
+
+        nvEvoLogDisp(pDispEvo, bad ? EVO_LOG_WARN : EVO_LOG_INFO,
+                     "z-trace: head %u layer %u phywins 0x%x (%u)%s",
+                     head, layer, mask, nvPopCount32(mask),
+                     bad ? " VIOLATION" : "");
+    }
+
+    if ((pTimings == NULL) || (numTiles == 0)) {
+        return;
+    }
+
+    if (dsc && (sliceCount < numTiles)) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                     "z-trace: head %u VIOLATION %u DSC slices for %u tiles",
+                     head, sliceCount, numTiles);
+    }
+
+    FOR_EACH_INDEX_IN_MASK(32, tile, pConfig->tilesMask) {
+        const NvBool last = (tileIndex == (numTiles - 1));
+        const NvU32 width = !last ?
+            GetTileWidth(pTimings, pDscInfo, pConfig, tileIndex) :
+            ((tileStart < hActive) ? (hActive - tileStart) : 0);
+        const NvU32 slices = (sliceWidth != 0) ?
+            NV_UNSIGNED_DIV_CEIL(width, sliceWidth) : 0;
+        const NvBool bad = (width == 0) ||
+            ((tileStart + width) > hActive) ||
+            (slices > NV_EVO4_MAX_NUM_SLICES_PER_TILE) ||
+            (!last && (sliceWidth != 0) && ((width % sliceWidth) != 0));
+
+        nvEvoLogDisp(pDispEvo, bad ? EVO_LOG_WARN : EVO_LOG_INFO,
+                     "z-trace: head %u tile %u type %u start %u width %u slices %u%s",
+                     head, tile, (NvU32)pDevEvo->capabilities.hwTile[tile].type,
+                     tileStart, width, slices, bad ? " VIOLATION" : "");
+        tileStart += width;
+        tileIndex++;
+    } FOR_EACH_INDEX_IN_MASK_END;
+
+    if (tileStart != hActive) {
+        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                     "z-trace: head %u VIOLATION tiles cover %u of %u pixels",
+                     head, tileStart, hActive);
+    }
+}
+
+/*
+ * Physical window assignment changes need the same interlock handling as
+ * logical window assignment changes in EvoInitWindowMapping3().
+ */
+static void EvoTrackPhysicalWindowChangeCA(
+    NVDevEvoRec *pDevEvo,
+    const NVEvoChannel *pWindowChannel,
+    const NvU32 oldMask,
+    const NvU32 newMask,
+    NVEvoModesetUpdateState *pModesetUpdateState)
+{
+    if (oldMask == newMask) {
+        return;
+    }
+
+    pModesetUpdateState->windowMappingChanged = TRUE;
+    nvDisableCoreInterlockUpdateState(pDevEvo,
+                                      &pModesetUpdateState->updateState,
+                                      pWindowChannel);
+}
+
+/*
+ * Keep the software window-to-head mapping and advertised layers unchanged.
+ * Hardware ownership follows the physical assignment for the current mode:
+ * an unusable layer has neither an owner nor physical windows. This matches
+ * the unassigned-window state established by overlay-off initialization.
+ *
+ * The caller has shut down heads whose layer ownership changes.
+ */
+static void EvoSetWindowOwnerCA(
+    NVDevEvoRec *pDevEvo,
+    const NvU32 sd,
+    const NVEvoChannel *pWindowChannel,
+    const NvU32 head,
+    const NvU32 phywinsMask,
+    NVEvoModesetUpdateState *pModesetUpdateState)
+{
+    const NvU32 win = NV_EVO_CHANNEL_MASK_WINDOW_NUMBER(
+        pWindowChannel->channelMask);
+    const void *pCoreDma = pDevEvo->pSubDevices[sd]->pCoreDma;
+    const NvU32 oldControl =
+        nvDmaLoadPioMethod(pCoreDma, NVCA7D_WINDOW_SET_CONTROL(win));
+    const NvU32 oldOwner = DRF_VAL(CA7D, _WINDOW_SET_CONTROL, _OWNER, oldControl);
+    const NvU32 owner = (phywinsMask != 0) ? head :
+        NVCA7D_WINDOW_SET_CONTROL_OWNER_NONE;
+
+    if (oldOwner != owner) {
+        pModesetUpdateState->windowMappingChanged = TRUE;
+        nvDisableCoreInterlockUpdateState(pDevEvo,
+                                          &pModesetUpdateState->updateState,
+                                          pWindowChannel);
+    }
+
+    /*
+     * Initialization may have queued a default binding that is not yet visible
+     * in PIO. Write the final owner even when the cached owner already matches.
+     */
+    nvDmaSetStartEvoMethod(pDevEvo->core, NVCA7D_WINDOW_SET_CONTROL(win), 1);
+    nvDmaSetEvoMethodData(pDevEvo->core,
+        FLD_SET_DRF_NUM(CA7D, _WINDOW_SET_CONTROL, _OWNER, owner, oldControl));
+}
+
 static void EvoSetMultiTileConfigCA(const NVDispEvoRec *pDispEvo,
                                     const NvU32 head,
                                     const NVHwModeTimingsEvo *pTimings,
@@ -2884,6 +3165,8 @@ static void EvoSetMultiTileConfigCA(const NVDispEvoRec *pDispEvo,
 
     nvUpdateUpdateState(pDevEvo, pUpdateState, pCoreChannel);
 
+    ZTraceMultiTileConfigCA(pDispEvo, head, pTimings, pDscInfo, pConfig);
+
     nvDmaSetStartEvoMethod(pCoreChannel, NVCA7D_HEAD_SET_TILE_MASK(head), 1);
     nvDmaSetEvoMethodData(pCoreChannel, pConfig->tilesMask);
 
@@ -2893,7 +3176,25 @@ static void EvoSetMultiTileConfigCA(const NVDispEvoRec *pDispEvo,
         const NvU32 win = NV_EVO_CHANNEL_MASK_WINDOW_NUMBER(
             pWindowChannel->channelMask);
 
-        nvAssert(nvPopCount32(pConfig->tilesMask) == nvPopCount32(phywinsMask));
+        const void *pCoreDma =
+            pDevEvo->pSubDevices[pDispEvo->displayOwner]->pCoreDma;
+        const NvU32 oldPhywinsMask =
+            nvDmaLoadPioMethod(pCoreDma, NVCA7D_WINDOW_SET_PHYSICAL(win));
+
+        EvoTrackPhysicalWindowChangeCA(pDevEvo, pWindowChannel,
+                                        oldPhywinsMask, phywinsMask,
+                                        pModesetUpdateState);
+
+        /* Retain ownership during shutdown; change it in the next modeset. */
+        if (pTimings != NULL) {
+            EvoSetWindowOwnerCA(pDevEvo, pDispEvo->displayOwner,
+                                pWindowChannel, head, phywinsMask,
+                                pModesetUpdateState);
+        }
+
+        /* Unusable layers have no physical windows assigned. */
+        nvAssert((phywinsMask == 0) ||
+                 (nvPopCount32(pConfig->tilesMask) == nvPopCount32(phywinsMask)));
 
         nvDmaSetStartEvoMethod(pCoreChannel,
                                NVCA7D_WINDOW_SET_PHYSICAL(win), 1);
